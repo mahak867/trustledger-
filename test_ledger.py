@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 
-from ledger import TrustLedger, LedgerError, STARTING_BALANCE
+from ledger import TrustLedger, LedgerError, STARTING_BALANCE, evaluate_acceptance_criteria
 
 
 class TrustLedgerTests(unittest.TestCase):
@@ -320,6 +320,163 @@ class TrustLedgerTests(unittest.TestCase):
         a = self._register("A")
         self.assertEqual(self.ledger.public_key_hex(), self.ledger.public_key_hex())
         self.assertEqual(len(self.ledger.public_key_hex()), 64)  # 32 bytes, hex-encoded
+
+    # -- deterministic dispute resolution -----------------------------------
+
+    def test_transaction_without_criteria_disputes_the_old_way(self):
+        """Backward compatibility: omitting acceptance_criteria entirely must
+        behave EXACTLY as before — freeze, no auto-resolution."""
+        a = self._register("A")
+        b = self._register("B")
+        tx = self.ledger.propose_transaction(a["agent_id"], a["api_key"], b["agent_id"], 50)
+        disputed = self.ledger.dispute_transaction(tx["tx_id"], a["agent_id"], a["api_key"], "bad")
+        self.assertEqual(disputed["status"], "disputed")
+        self.assertEqual(disputed["resolution_tier"], "manual-freeze")
+
+    def test_deterministic_dispute_releases_funds_when_criteria_pass(self):
+        a = self._register("Buyer")
+        b = self._register("Seller")
+        tx = self.ledger.propose_transaction(
+            a["agent_id"], a["api_key"], b["agent_id"], 100,
+            acceptance_criteria={"assertions": [{"path": "rows", "op": "gte", "value": 100}]},
+        )
+        self.ledger.submit_deliverable(tx["tx_id"], b["agent_id"], b["api_key"], {"rows": 150})
+        resolved = self.ledger.dispute_transaction(
+            tx["tx_id"], a["agent_id"], a["api_key"], "wanted to double check"
+        )
+        self.assertEqual(resolved["status"], "released")
+        self.assertEqual(resolved["resolution_tier"], "deterministic")
+        self.assertTrue(any(c["passed"] for c in resolved["checks"]))
+        # Seller got paid despite the "dispute", because the work was fine.
+        self.assertEqual(self.ledger.balance(b["agent_id"]), STARTING_BALANCE + 100)
+        self.assertEqual(self.ledger.balance(a["agent_id"]), STARTING_BALANCE - 100)
+
+    def test_deterministic_dispute_refunds_when_criteria_fail(self):
+        a = self._register("Buyer")
+        b = self._register("Seller")
+        tx = self.ledger.propose_transaction(
+            a["agent_id"], a["api_key"], b["agent_id"], 100,
+            acceptance_criteria={"assertions": [{"path": "rows", "op": "gte", "value": 100}]},
+        )
+        self.ledger.submit_deliverable(tx["tx_id"], b["agent_id"], b["api_key"], {"rows": 5})
+        resolved = self.ledger.dispute_transaction(
+            tx["tx_id"], a["agent_id"], a["api_key"], "way too few rows"
+        )
+        self.assertEqual(resolved["status"], "refunded")
+        self.assertEqual(resolved["resolution_tier"], "deterministic")
+        self.assertFalse(all(c["passed"] for c in resolved["checks"]))
+        # Buyer got their money back; seller got nothing.
+        self.assertEqual(self.ledger.balance(a["agent_id"]), STARTING_BALANCE)
+        self.assertEqual(self.ledger.balance(b["agent_id"]), STARTING_BALANCE)
+
+    def test_deterministic_resolution_is_reproducible(self):
+        """Same deliverable + same criteria must always yield the same
+        verdict — a judge (or anyone) should be able to replay it."""
+        a, b = self._register("A"), self._register("B")
+        criteria = {"assertions": [{"path": "score", "op": "gte", "value": 80}]}
+        deliverable = {"score": 92}
+        passed1, checks1 = evaluate_acceptance_criteria(deliverable, criteria)
+        passed2, checks2 = evaluate_acceptance_criteria(deliverable, criteria)
+        self.assertEqual(passed1, passed2)
+        self.assertEqual(checks1, checks2)
+        self.assertTrue(passed1)
+
+    def test_fault_asymmetric_reputation_frivolous_dispute_hurts_buyer_not_seller(self):
+        """The core design claim: if a buyer disputes GOOD work and loses,
+        it should hurt the BUYER's reputation, not the seller's."""
+        a = self._register("FrivolousBuyer")
+        b = self._register("HonestSeller")
+        tx = self.ledger.propose_transaction(
+            a["agent_id"], a["api_key"], b["agent_id"], 60,
+            acceptance_criteria={"assertions": [{"path": "ok", "op": "eq", "value": True}]},
+        )
+        self.ledger.submit_deliverable(tx["tx_id"], b["agent_id"], b["api_key"], {"ok": True})
+        self.ledger.dispute_transaction(tx["tx_id"], a["agent_id"], a["api_key"], "just checking")
+
+        seller_rep = self.ledger.reputation(b["agent_id"])
+        buyer_rep = self.ledger.reputation(a["agent_id"])
+        self.assertEqual(seller_rep["disputed_transactions"], 0)   # NOT dinged
+        self.assertEqual(buyer_rep["disputed_transactions"], 1)    # dinged instead
+
+    def test_fault_asymmetric_reputation_bad_delivery_hurts_seller(self):
+        a = self._register("HonestBuyer")
+        b = self._register("FlakySeller")
+        tx = self.ledger.propose_transaction(
+            a["agent_id"], a["api_key"], b["agent_id"], 60,
+            acceptance_criteria={"assertions": [{"path": "ok", "op": "eq", "value": True}]},
+        )
+        self.ledger.submit_deliverable(tx["tx_id"], b["agent_id"], b["api_key"], {"ok": False})
+        self.ledger.dispute_transaction(tx["tx_id"], a["agent_id"], a["api_key"], "not ok")
+
+        seller_rep = self.ledger.reputation(b["agent_id"])
+        buyer_rep = self.ledger.reputation(a["agent_id"])
+        self.assertEqual(seller_rep["disputed_transactions"], 1)   # dinged
+        self.assertEqual(buyer_rep["disputed_transactions"], 0)    # NOT dinged
+
+    def test_only_seller_can_submit_deliverable(self):
+        a, b, stranger = self._register("A"), self._register("B"), self._register("C")
+        tx = self.ledger.propose_transaction(a["agent_id"], a["api_key"], b["agent_id"], 30)
+        with self.assertRaises(LedgerError):
+            self.ledger.submit_deliverable(tx["tx_id"], a["agent_id"], a["api_key"], {"x": 1})
+        with self.assertRaises(LedgerError):
+            self.ledger.submit_deliverable(tx["tx_id"], stranger["agent_id"], stranger["api_key"], {"x": 1})
+
+    def test_cannot_submit_deliverable_twice(self):
+        a, b = self._register("A"), self._register("B")
+        tx = self.ledger.propose_transaction(a["agent_id"], a["api_key"], b["agent_id"], 30)
+        self.ledger.submit_deliverable(tx["tx_id"], b["agent_id"], b["api_key"], {"x": 1})
+        with self.assertRaises(LedgerError):
+            self.ledger.submit_deliverable(tx["tx_id"], b["agent_id"], b["api_key"], {"x": 2})
+
+    def test_dispute_with_criteria_but_no_deliverable_falls_back_to_freeze(self):
+        """Criteria alone isn't enough — without an actual deliverable to
+        check them against, there's nothing to replay, so it must fall back
+        to the safe freeze behavior rather than resolving against nothing."""
+        a, b = self._register("A"), self._register("B")
+        tx = self.ledger.propose_transaction(
+            a["agent_id"], a["api_key"], b["agent_id"], 40,
+            acceptance_criteria={"assertions": [{"path": "x", "op": "eq", "value": 1}]},
+        )
+        disputed = self.ledger.dispute_transaction(tx["tx_id"], a["agent_id"], a["api_key"], "no delivery")
+        self.assertEqual(disputed["status"], "disputed")
+        self.assertEqual(disputed["resolution_tier"], "manual-freeze")
+
+    # -- criteria evaluator safety & correctness -----------------------------
+
+    def test_criteria_evaluator_rejects_unknown_op_safely(self):
+        passed, checks = evaluate_acceptance_criteria(
+            {"x": 1}, {"assertions": [{"path": "x", "op": "__import__", "value": 1}]}
+        )
+        self.assertFalse(passed)
+        self.assertFalse(checks[0]["passed"])
+
+    def test_criteria_evaluator_does_not_execute_arbitrary_code(self):
+        """The whole point of NOT using eval(): a malicious 'value' or 'path'
+        must never be treated as executable code, only as inert data."""
+        malicious_deliverable = {"x": "__import__('os').system('echo pwned')"}
+        passed, checks = evaluate_acceptance_criteria(
+            malicious_deliverable,
+            {"assertions": [{"path": "x", "op": "eq", "value": "safe"}]},
+        )
+        # Should just be a normal failed string comparison, nothing executed.
+        self.assertFalse(passed)
+
+    def test_criteria_evaluator_schema_type_check(self):
+        passed, checks = evaluate_acceptance_criteria(
+            [1, 2, 3], {"schema": {"type": "object"}}
+        )
+        self.assertFalse(passed)
+        passed2, _ = evaluate_acceptance_criteria(
+            {"a": 1}, {"schema": {"type": "object", "required": ["a", "b"]}}
+        )
+        self.assertFalse(passed2)  # missing required field "b"
+
+    def test_criteria_evaluator_nested_path(self):
+        passed, checks = evaluate_acceptance_criteria(
+            {"result": {"items": [{"id": 7}]}},
+            {"assertions": [{"path": "result.items.0.id", "op": "eq", "value": 7}]},
+        )
+        self.assertTrue(passed)
 
 
 if __name__ == "__main__":

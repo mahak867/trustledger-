@@ -20,6 +20,7 @@ dependencies and zero setup beyond `python3 server.py`.
 import json
 import math
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -44,6 +45,121 @@ class LedgerError(Exception):
 
 def _new_id(prefix):
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+# ---------------------------------------------------------------------
+# Deterministic acceptance-criteria evaluation
+#
+# Deliberately NOT using eval()/exec() on any of this — criteria and
+# deliverables both come from untrusted callers over the network, so this
+# is a small, closed set of safe comparison operators instead of arbitrary
+# code execution.
+# ---------------------------------------------------------------------
+
+_CRITERIA_OPS = {
+    "eq": lambda a, b: a == b,
+    "ne": lambda a, b: a != b,
+    "gt": lambda a, b: a is not None and a > b,
+    "gte": lambda a, b: a is not None and a >= b,
+    "lt": lambda a, b: a is not None and a < b,
+    "lte": lambda a, b: a is not None and a <= b,
+    "contains": lambda a, b: (b in a) if a is not None else False,
+    "nonempty": lambda a, b: bool(a),
+    "regex": lambda a, b: bool(re.match(b, a)) if isinstance(a, str) else False,
+}
+
+
+def _get_path(obj, path):
+    """Dotted-path traversal into a dict/list, e.g. 'result.count' or 'items.0.id'."""
+    current = obj
+    for part in path.split("."):
+        if isinstance(current, dict):
+            if part not in current:
+                return None, False
+            current = current[part]
+        elif isinstance(current, list):
+            try:
+                idx = int(part)
+            except ValueError:
+                return None, False
+            if idx < 0 or idx >= len(current):
+                return None, False
+            current = current[idx]
+        else:
+            return None, False
+    return current, True
+
+
+def _check_schema(deliverable, schema):
+    """Minimal JSON-Schema subset: type + required (top-level only)."""
+    errors = []
+    expected_type = schema.get("type")
+    type_map = {
+        "object": dict, "array": list, "string": str,
+        "number": (int, float), "integer": int, "boolean": bool,
+    }
+    if expected_type and expected_type in type_map:
+        py_type = type_map[expected_type]
+        if not isinstance(deliverable, py_type) or (
+            expected_type == "integer" and isinstance(deliverable, bool)
+        ):
+            errors.append(f"expected type {expected_type}")
+            return errors
+    for field in schema.get("required", []):
+        if not isinstance(deliverable, dict) or field not in deliverable:
+            errors.append(f"missing required field: {field}")
+    return errors
+
+
+def evaluate_acceptance_criteria(deliverable, criteria):
+    """
+    Mechanically evaluates `criteria` (a dict with optional "schema" and
+    "assertions" keys) against `deliverable`. Returns (passed: bool,
+    checks: list[dict]) — checks is a full audit trail of every rule
+    applied and whether it passed, so a verdict is explainable, not just a
+    yes/no. Only handles mechanically-checkable criteria; there is no
+    subjective/semantic fallback (an intentional, disclosed scope cut).
+    """
+    checks = []
+    all_passed = True
+
+    schema = criteria.get("schema")
+    if schema:
+        schema_errors = _check_schema(deliverable, schema)
+        passed = len(schema_errors) == 0
+        all_passed = all_passed and passed
+        checks.append({
+            "kind": "schema", "spec": schema,
+            "passed": passed, "detail": "; ".join(schema_errors) or "schema OK",
+        })
+
+    for assertion in criteria.get("assertions", []):
+        path = assertion.get("path", "")
+        op = assertion.get("op")
+        expected = assertion.get("value")
+        actual, found = _get_path(deliverable, path)
+
+        if op not in _CRITERIA_OPS:
+            passed = False
+            detail = f"unknown op: {op}"
+        elif op != "nonempty" and not found:
+            passed = False
+            detail = f"path '{path}' not found in deliverable"
+        else:
+            try:
+                passed = _CRITERIA_OPS[op](actual, expected)
+                detail = f"{path} {op} {expected!r} -> {passed} (actual={actual!r})"
+            except TypeError:
+                passed = False
+                detail = f"{path} {op} {expected!r} -> type mismatch (actual={actual!r})"
+
+        all_passed = all_passed and passed
+        checks.append({
+            "kind": "assertion", "spec": assertion,
+            "passed": passed, "detail": detail,
+        })
+
+    return all_passed, checks
 
 
 class TrustLedger:
@@ -109,16 +225,21 @@ class TrustLedger:
                 );
 
                 CREATE TABLE IF NOT EXISTS transactions (
-                    tx_id           TEXT PRIMARY KEY,
-                    from_agent      TEXT NOT NULL,
-                    to_agent        TEXT NOT NULL,
-                    amount          REAL NOT NULL,
-                    description     TEXT,
-                    status          TEXT NOT NULL,  -- pending / released / disputed / cancelled
-                    from_confirmed  INTEGER NOT NULL DEFAULT 0,
-                    to_confirmed    INTEGER NOT NULL DEFAULT 0,
-                    created_at      REAL NOT NULL,
-                    resolved_at     REAL
+                    tx_id                TEXT PRIMARY KEY,
+                    from_agent           TEXT NOT NULL,
+                    to_agent             TEXT NOT NULL,
+                    amount               REAL NOT NULL,
+                    description          TEXT,
+                    status               TEXT NOT NULL,  -- pending / released / refunded / disputed
+                    from_confirmed       INTEGER NOT NULL DEFAULT 0,
+                    to_confirmed         INTEGER NOT NULL DEFAULT 0,
+                    created_at           REAL NOT NULL,
+                    resolved_at          REAL,
+                    acceptance_criteria  TEXT,   -- JSON, nullable (opt-in feature)
+                    deliverable          TEXT,   -- JSON, nullable
+                    resolution_tier      TEXT,   -- mutual-confirm / deterministic / manual-freeze
+                    at_fault_agent       TEXT,   -- which agent (id) was at fault, if determinable
+                    checks               TEXT    -- JSON audit trail of criteria evaluation, nullable
                 );
 
                 CREATE TABLE IF NOT EXISTS ratings (
@@ -132,6 +253,23 @@ class TrustLedger:
                 );
                 """
             )
+            # Lightweight migration for a DB created by an earlier version of
+            # this schema (e.g. the already-deployed instance): add any
+            # missing columns without touching existing data. SQLite has no
+            # "ADD COLUMN IF NOT EXISTS", so we check pragma table_info first.
+            existing_cols = {
+                row[1] for row in c.execute("PRAGMA table_info(transactions)").fetchall()
+            }
+            migrations = {
+                "acceptance_criteria": "TEXT",
+                "deliverable": "TEXT",
+                "resolution_tier": "TEXT",
+                "at_fault_agent": "TEXT",
+                "checks": "TEXT",
+            }
+            for col, col_type in migrations.items():
+                if col not in existing_cols:
+                    c.execute(f"ALTER TABLE transactions ADD COLUMN {col} {col_type}")
 
     # ---------------------------------------------------------------
     # Agents
@@ -182,7 +320,8 @@ class TrustLedger:
     # Transactions (escrow)
     # ---------------------------------------------------------------
 
-    def propose_transaction(self, from_agent, api_key, to_agent, amount, description=""):
+    def propose_transaction(self, from_agent, api_key, to_agent, amount,
+                             description="", acceptance_criteria=None):
         if not isinstance(amount, (int, float)) or isinstance(amount, bool):
             raise LedgerError("amount must be a number")
         if not math.isfinite(amount):
@@ -195,6 +334,11 @@ class TrustLedger:
             raise LedgerError("from_agent and to_agent must differ")
         if description and len(description) > MAX_TEXT_LENGTH:
             raise LedgerError(f"description must be under {MAX_TEXT_LENGTH} characters")
+        criteria_json = None
+        if acceptance_criteria is not None:
+            if not isinstance(acceptance_criteria, dict):
+                raise LedgerError("acceptance_criteria must be an object")
+            criteria_json = json.dumps(acceptance_criteria)
 
         self._authenticate(from_agent, api_key)
         self.get_agent(to_agent)  # ensures recipient exists
@@ -214,10 +358,45 @@ class TrustLedger:
                 raise LedgerError(f"insufficient balance for amount {amount}")
             c.execute(
                 "INSERT INTO transactions "
-                "(tx_id, from_agent, to_agent, amount, description, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-                (tx_id, from_agent, to_agent, amount, description, time.time()),
+                "(tx_id, from_agent, to_agent, amount, description, status, "
+                " created_at, acceptance_criteria) "
+                "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+                (tx_id, from_agent, to_agent, amount, description, time.time(), criteria_json),
             )
+        return self.get_transaction(tx_id)
+
+    def submit_deliverable(self, tx_id, agent_id, api_key, deliverable):
+        """
+        The seller (to_agent) submits the actual work product. Optional —
+        only meaningful if the transaction has acceptance_criteria, since
+        that's what enables automatic dispute resolution later. Can only be
+        called once, while the transaction is still pending.
+        """
+        self._authenticate(agent_id, api_key)
+        tx = self.get_transaction(tx_id)
+
+        if tx["status"] != "pending":
+            raise LedgerError(f"transaction is not pending (status={tx['status']})")
+        if agent_id != tx["to_agent"]:
+            raise LedgerError("only the receiving agent (to_agent) can submit a deliverable")
+        if tx["deliverable"] is not None:
+            raise LedgerError("a deliverable was already submitted for this transaction")
+
+        try:
+            deliverable_json = json.dumps(deliverable)
+        except TypeError as e:
+            raise LedgerError(f"deliverable must be JSON-serializable: {e}")
+        if len(deliverable_json) > 50_000:
+            raise LedgerError("deliverable too large (max 50KB serialized)")
+
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE transactions SET deliverable = ? "
+                "WHERE tx_id = ? AND status = 'pending' AND deliverable IS NULL",
+                (deliverable_json, tx_id),
+            )
+            if cur.rowcount == 0:
+                raise LedgerError("could not submit deliverable (already set, or transaction resolved)")
         return self.get_transaction(tx_id)
 
     def get_transaction(self, tx_id):
@@ -228,7 +407,10 @@ class TrustLedger:
         if row is None:
             raise LedgerError(f"unknown tx_id: {tx_id}")
         tx = dict(row)
-        if tx["status"] in ("released", "disputed"):
+        for field in ("acceptance_criteria", "deliverable", "checks"):
+            if tx.get(field):
+                tx[field] = json.loads(tx[field])
+        if tx["status"] in ("released", "refunded", "disputed"):
             tx["signature"] = self._sign_receipt(tx)
             tx["public_key"] = self._public_key_hex
         return tx
@@ -325,11 +507,26 @@ class TrustLedger:
         if agent_id not in (tx["from_agent"], tx["to_agent"]):
             raise LedgerError("agent is not a party to this transaction")
 
+        has_criteria = tx.get("acceptance_criteria") is not None
+        has_deliverable = tx.get("deliverable") is not None
+
+        if has_criteria and has_deliverable:
+            return self._resolve_dispute_deterministically(tx_id, tx, agent_id, reason)
+        return self._freeze_dispute(tx_id, agent_id, reason)
+
+    def _freeze_dispute(self, tx_id, agent_id, reason):
+        """
+        Original behavior, unchanged: no acceptance criteria + deliverable
+        were provided, so there's nothing to mechanically check. Funds
+        freeze pending a human/external arbiter. Both parties' dispute
+        counts are affected equally, since fault can't be determined.
+        """
         with self._conn() as c:
             # Guard with "AND status = 'pending'" so this can't race against a
             # concurrent confirm/dispute call on the same transaction.
             cur = c.execute(
                 "UPDATE transactions SET status = 'disputed', resolved_at = ?, "
+                "resolution_tier = 'manual-freeze', "
                 "description = description || ' [DISPUTE by ' || ? || ': ' || ? || ']' "
                 "WHERE tx_id = ? AND status = 'pending'",
                 (time.time(), agent_id, reason, tx_id),
@@ -338,6 +535,43 @@ class TrustLedger:
                 raise LedgerError("transaction was resolved by a concurrent call")
         # Escrowed funds stay locked (deducted from sender, not yet credited to
         # receiver) until a human/arbiter resolves the dispute out of band.
+        return self.get_transaction(tx_id)
+
+    def _resolve_dispute_deterministically(self, tx_id, tx, disputing_agent, reason):
+        """
+        Acceptance criteria + a submitted deliverable both exist, so the
+        dispute can be settled mechanically: replay the criteria against the
+        deliverable right now and pay out immediately, no human needed.
+
+        Fault-asymmetric by design: if the criteria PASS, the deliverable
+        was actually fine, so the dispute was frivolous — fault (and the
+        reputation hit) lands on whoever disputed, not the seller. If the
+        criteria FAIL, the seller is at fault. This means a buyer can't
+        damage an honest seller's reputation just by disputing and losing.
+        """
+        passed, checks = evaluate_acceptance_criteria(
+            tx["deliverable"], tx["acceptance_criteria"]
+        )
+        new_status = "released" if passed else "refunded"
+        payout_agent = tx["to_agent"] if passed else tx["from_agent"]
+        at_fault = disputing_agent if passed else tx["to_agent"]
+        checks_json = json.dumps(checks)
+
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE transactions SET status = ?, resolved_at = ?, "
+                "resolution_tier = 'deterministic', at_fault_agent = ?, checks = ?, "
+                "description = description || ' [DISPUTE by ' || ? || ': ' || ? || ']' "
+                "WHERE tx_id = ? AND status = 'pending'",
+                (new_status, time.time(), at_fault, checks_json,
+                 disputing_agent, reason, tx_id),
+            )
+            if cur.rowcount == 0:
+                raise LedgerError("transaction was resolved by a concurrent call")
+            c.execute(
+                "UPDATE agents SET balance = balance + ? WHERE agent_id = ?",
+                (tx["amount"], payout_agent),
+            )
         return self.get_transaction(tx_id)
 
     # ---------------------------------------------------------------
@@ -352,7 +586,7 @@ class TrustLedger:
         self._authenticate(rater, api_key)
         tx = self.get_transaction(tx_id)
 
-        if tx["status"] not in ("released", "disputed"):
+        if tx["status"] not in ("released", "refunded", "disputed"):
             raise LedgerError("can only rate resolved transactions")
         if rater not in (tx["from_agent"], tx["to_agent"]):
             raise LedgerError("agent is not a party to this transaction")
@@ -375,10 +609,19 @@ class TrustLedger:
                 "WHERE status = 'released' AND (from_agent = ? OR to_agent = ?)",
                 (agent_id, agent_id),
             ).fetchone()[0]
+            # Fault-asymmetric by design: a manually-frozen dispute (no
+            # criteria/deliverable to check mechanically) still counts
+            # against both parties equally, exactly as before — fault
+            # genuinely can't be determined without a human. But a
+            # DETERMINISTICALLY resolved dispute only counts against
+            # whichever agent `at_fault_agent` actually names, so a buyer
+            # who loses a frivolous dispute can't drag an honest seller's
+            # score down, and vice versa.
             disputed = c.execute(
                 "SELECT COUNT(*) FROM transactions "
-                "WHERE status = 'disputed' AND (from_agent = ? OR to_agent = ?)",
-                (agent_id, agent_id),
+                "WHERE (status = 'disputed' AND (from_agent = ? OR to_agent = ?)) "
+                "   OR (at_fault_agent = ?)",
+                (agent_id, agent_id, agent_id),
             ).fetchone()[0]
             rating_row = c.execute(
                 "SELECT COUNT(*) AS n, AVG(stars) AS avg_stars FROM ratings WHERE ratee = ?",

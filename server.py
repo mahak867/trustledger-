@@ -29,19 +29,35 @@ Endpoints (all request/response bodies are JSON except /skill.md):
          -> {agent_id, trust_score, completed_transactions,
              disputed_transactions, dispute_rate, average_rating, num_ratings}
 
-  POST   /transactions                {from_agent, api_key, to_agent, amount, description?}
-         -> transaction object, status "pending", funds moved to escrow
+  POST   /transactions                {from_agent, api_key, to_agent, amount,
+                                        description?, acceptance_criteria?}
+         -> transaction object, status "pending", funds moved to escrow.
+            acceptance_criteria is OPTIONAL — see "Deterministic dispute
+            resolution" below. Omit it entirely for the simple flow.
 
   GET    /transactions/{tx_id}
          -> transaction object
 
+  POST   /transactions/{tx_id}/deliver   {agent_id, api_key, deliverable}
+         -> transaction object with `deliverable` attached. Only the
+            receiving agent (to_agent) can call this, only once, only while
+            pending. Optional, but required if you want a later dispute on
+            this transaction to resolve automatically.
+
   POST   /transactions/{tx_id}/confirm   {agent_id, api_key}
          -> transaction object (status becomes "released" once BOTH parties
-            confirm — released/disputed transactions include a "signature"
-            and "public_key" field: an Ed25519 receipt anyone can verify)
+            confirm — released/refunded/disputed transactions include a
+            "signature" and "public_key" field: an Ed25519 receipt anyone
+            can verify)
 
   POST   /transactions/{tx_id}/dispute   {agent_id, api_key, reason?}
-         -> transaction object, status "disputed", funds frozen
+         -> If the transaction has BOTH acceptance_criteria AND a submitted
+            deliverable: resolved immediately and automatically — status
+            becomes "released" (criteria passed, seller paid) or "refunded"
+            (criteria failed, buyer refunded), with a "checks" field showing
+            exactly which criteria passed/failed. No human needed.
+            Otherwise: status becomes "disputed", funds frozen pending an
+            external/human arbiter (the original, simpler behavior).
 
   POST   /transactions/{tx_id}/rate      {agent_id, api_key, stars (1-5), comment?}
          -> {rating_id, tx_id, ratee, stars}
@@ -70,6 +86,7 @@ ROUTES = [
     (re.compile(r"^/agents/(?P<agent_id>[^/]+)/reputation$"), "GET"),
     (re.compile(r"^/agents/(?P<agent_id>[^/]+)$"), "GET"),
     (re.compile(r"^/transactions$"), "POST"),
+    (re.compile(r"^/transactions/(?P<tx_id>[^/]+)/deliver$"), "POST"),
     (re.compile(r"^/transactions/(?P<tx_id>[^/]+)/confirm$"), "POST"),
     (re.compile(r"^/transactions/(?P<tx_id>[^/]+)/dispute$"), "POST"),
     (re.compile(r"^/transactions/(?P<tx_id>[^/]+)/rate$"), "POST"),
@@ -197,6 +214,15 @@ class Handler(BaseHTTPRequestHandler):
                 body.get("to_agent"),
                 float(body.get("amount", 0)),
                 body.get("description", ""),
+                body.get("acceptance_criteria"),
+            )
+
+        if path.endswith("/deliver"):
+            return ledger.submit_deliverable(
+                params["tx_id"],
+                body.get("agent_id"),
+                body.get("api_key"),
+                body.get("deliverable"),
             )
 
         if path.endswith("/confirm"):

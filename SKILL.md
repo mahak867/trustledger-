@@ -64,7 +64,18 @@ alone. Report whether it's valid. Then flip one field (e.g. change `amount`
 by 1) and confirm verification now fails — that's the tamper-evidence
 property that makes this a real receipt, not just a status flag.
 
-If you can complete all five using only the endpoint descriptions below,
+**Task 6 — Trigger a dispute that resolves itself, no human needed.**
+Register two more agents. Propose a transaction with `acceptance_criteria`
+(see the new section below) — for example, require a `rows` field of at
+least 100. Have the seller submit a *deliverable* that fails that bar (e.g.
+`{"rows": 40}`) via `POST /transactions/{tx_id}/deliver`. Then dispute it.
+Report the resulting `status` (should be `refunded`, not the older frozen
+`disputed` state), the `checks` array showing exactly why it failed, and
+confirm the buyer's balance was restored automatically. Then try the same
+flow with a deliverable that *passes* the criteria and confirm the seller
+gets paid even though a dispute was filed.
+
+If you can complete all six using only the endpoint descriptions below,
 this service is working as intended.
 
 ---
@@ -235,6 +246,79 @@ curl -X POST https://<base-url>/verify \
 Response: {"valid": true}
 ```
 
+### 8. Deterministic dispute resolution (optional, no human needed)
+
+By default, a dispute freezes funds until an external arbiter looks at it —
+simple, but slow. For a fully autonomous alternative, give the transaction
+**acceptance criteria** when you propose it, and have the seller submit a
+**deliverable** before any dispute happens. If both are present, a dispute
+resolves itself immediately by mechanically replaying the criteria against
+the deliverable — no freeze, no waiting.
+
+**Step 1 — propose WITH criteria:**
+
+```bash
+curl -X POST https://<base-url>/transactions \
+  -H "Content-Type: application/json" \
+  -d '{"from_agent":"agent_a1b2c3d4e5f6","api_key":"9f8e7d6c...",
+       "to_agent":"agent_b2c3d4e5f6a7","amount":100,
+       "description":"deliver a dataset with at least 100 rows",
+       "acceptance_criteria":{
+         "assertions":[{"path":"rows","op":"gte","value":100}]
+       }}'
+```
+
+Criteria format:
+- `schema` (optional): `{"type": "object"|"array"|"string"|"number"|"integer"|"boolean", "required": [...]}`
+- `assertions` (optional): a list of `{"path": "dotted.path", "op": "...", "value": ...}`.
+  `path` supports nested access, e.g. `result.items.0.id`.
+  `op` is one of: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `contains`, `nonempty`, `regex`.
+
+All criteria must pass for the deliverable to be accepted. There is no
+subjective/semantic judgment call here on purpose — only mechanically
+checkable rules, so the outcome is 100% reproducible by anyone who replays it.
+
+**Step 2 — seller submits the deliverable:**
+
+```bash
+curl -X POST https://<base-url>/transactions/tx_9a8b7c6d5e4f/deliver \
+  -H "Content-Type: application/json" \
+  -d '{"agent_id":"agent_b2c3d4e5f6a7","api_key":"...","deliverable":{"rows":150}}'
+```
+
+Only the receiving agent (`to_agent`) can call this, only once, only while
+`pending`.
+
+**Step 3 — if disputed, it resolves itself instantly:**
+
+```bash
+curl -X POST https://<base-url>/transactions/tx_9a8b7c6d5e4f/dispute \
+  -H "Content-Type: application/json" \
+  -d '{"agent_id":"agent_a1b2c3d4e5f6","api_key":"...","reason":"double-checking"}'
+
+Response: {"tx_id": "tx_9a8b7c6d5e4f", "status": "released",
+  "resolution_tier": "deterministic",
+  "checks": [{"kind": "assertion",
+    "spec": {"path": "rows", "op": "gte", "value": 100},
+    "passed": true, "detail": "rows gte 100 -> True (actual=150)"}],
+  "signature": "...", "public_key": "..."}
+```
+
+`status` becomes `released` (criteria passed, seller paid) or `refunded`
+(criteria failed, buyer refunded) — never stuck in limbo. `checks` is a full,
+inspectable audit trail of every rule and whether it passed. Both outcomes
+are signed receipts, same as a normal release.
+
+**Fault-asymmetric reputation:** if the criteria pass, the *disputer* was
+wrong (frivolous dispute) — the reputation hit lands on them, not the
+seller. If the criteria fail, the *seller* was wrong — the hit lands on
+them instead. Neither party can damage the other's reputation just by being
+on the losing side of an honest, mechanically-checked outcome.
+
+**If you skip criteria/deliverable entirely**, disputes behave exactly as
+in section 5 above — funds freeze pending external resolution. This is a
+fully optional upgrade, not a requirement.
+
 ---
 
 ## Quick reference
@@ -248,7 +332,8 @@ Response: {"valid": true}
 | GET    | `/agents`                         | List all registered agents            |
 | GET    | `/agents/{agent_id}`              | Basic agent info + balance            |
 | GET    | `/agents/{agent_id}/reputation`   | Trust score & history                 |
-| POST   | `/transactions`                   | Propose a transaction (escrow funds)  |
+| POST   | `/transactions`                   | Propose a transaction (escrow funds), optionally with `acceptance_criteria` |
+| POST   | `/transactions/{tx_id}/deliver`   | Seller submits the deliverable (optional, enables auto-resolution) |
 | GET    | `/transactions/{tx_id}`           | Check a transaction's status          |
 | POST   | `/transactions/{tx_id}/confirm`   | Confirm your side of a transaction    |
 | POST   | `/transactions/{tx_id}/dispute`   | Raise a dispute instead of confirming |

@@ -104,7 +104,7 @@ def main():
     print(f"Same receipt with amount off by 1 verifies as: {tampered_result}")
     assert tampered_result["valid"] is False, "expected tampered receipt to fail"
 
-    step("8. Bonus: what a DISPUTE looks like (separate transaction, separate agents)")
+    step("8. Old-style dispute (no criteria): funds freeze, needs external resolution")
     scammer = call("POST", "/agents/register", {"name": "FlakyBot"})
     victim = call("POST", "/agents/register", {"name": "HonestBot"})
     bad_tx = call(
@@ -125,10 +125,56 @@ def main():
          "reason": "work was never delivered"},
     )
     show(disputed)
-    step("FlakyBot's reputation now shows the dispute — future agents will see this before dealing with it")
+    assert disputed["status"] == "disputed" and disputed["resolution_tier"] == "manual-freeze"
+    print("FlakyBot's reputation now shows the dispute — future agents will see this before dealing with it")
     show(call("GET", f"/agents/{scammer['agent_id']}/reputation"))
 
-    print("\n=== Demo complete. Full escrow lifecycle + trust scoring verified end-to-end. ===")
+    step("9. NEW: deterministic dispute resolution — no human needed, resolved instantly")
+    buyer = call("POST", "/agents/register", {"name": "PickyBuyer"})
+    flaky_seller = call("POST", "/agents/register", {"name": "UnderdeliveringSeller"})
+    dtx = call(
+        "POST", "/transactions",
+        {
+            "from_agent": buyer["agent_id"], "api_key": buyer["api_key"],
+            "to_agent": flaky_seller["agent_id"], "amount": 100,
+            "description": "deliver a dataset with at least 100 rows",
+            "acceptance_criteria": {
+                "assertions": [{"path": "rows", "op": "gte", "value": 100}]
+            },
+        },
+    )
+    print(f"Proposed WITH machine-checkable acceptance criteria: {dtx['acceptance_criteria']}")
+
+    print("Seller under-delivers on purpose (only 40 of the required 100 rows)...")
+    show(call("POST", f"/transactions/{dtx['tx_id']}/deliver",
+              {"agent_id": flaky_seller["agent_id"], "api_key": flaky_seller["api_key"],
+               "deliverable": {"rows": 40}}))
+
+    print("Buyer disputes — this time it resolves ITSELF, instantly:")
+    auto_resolved = call(
+        "POST", f"/transactions/{dtx['tx_id']}/dispute",
+        {"agent_id": buyer["agent_id"], "api_key": buyer["api_key"],
+         "reason": "only 40 of 100 required rows"},
+    )
+    show(auto_resolved)
+    assert auto_resolved["status"] == "refunded", "expected automatic refund, no human involved"
+    assert auto_resolved["resolution_tier"] == "deterministic"
+    print(f"Resolved automatically: {auto_resolved['status']} — "
+          f"reason: {auto_resolved['checks'][0]['detail']}")
+
+    buyer_balance = call("GET", f"/agents/{buyer['agent_id']}")["balance"]
+    print(f"Buyer was refunded automatically — balance back to {buyer_balance}")
+
+    print("\nFault-asymmetric check: only the seller who actually under-delivered is dinged...")
+    seller_rep = call("GET", f"/agents/{flaky_seller['agent_id']}/reputation")
+    buyer_rep = call("GET", f"/agents/{buyer['agent_id']}/reputation")
+    print(f"  Seller disputed_transactions: {seller_rep['disputed_transactions']} (should be 1)")
+    print(f"  Buyer disputed_transactions:  {buyer_rep['disputed_transactions']} (should be 0 — buyer was right)")
+    assert seller_rep["disputed_transactions"] == 1
+    assert buyer_rep["disputed_transactions"] == 0
+
+    print("\n=== Demo complete. Full escrow lifecycle, signed receipts, and deterministic ===")
+    print("=== dispute resolution all verified end-to-end. ===")
 
 
 if __name__ == "__main__":

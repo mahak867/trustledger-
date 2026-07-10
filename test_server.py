@@ -244,6 +244,49 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(bad_result["valid"])
 
+    def test_deliver_and_deterministic_dispute_resolution_over_http(self):
+        buyer = self._register("HTTP Buyer")
+        seller = self._register("HTTP Seller")
+
+        status, tx = call(
+            "POST", "/transactions",
+            {"from_agent": buyer["agent_id"], "api_key": buyer["api_key"],
+             "to_agent": seller["agent_id"], "amount": 80,
+             "acceptance_criteria": {
+                 "assertions": [{"path": "rows", "op": "gte", "value": 50}]
+             }},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("acceptance_criteria", tx)
+
+        status, delivered = call(
+            "POST", f"/transactions/{tx['tx_id']}/deliver",
+            {"agent_id": seller["agent_id"], "api_key": seller["api_key"],
+             "deliverable": {"rows": 20}},  # deliberately short
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(delivered["deliverable"], {"rows": 20})
+
+        status, resolved = call(
+            "POST", f"/transactions/{tx['tx_id']}/dispute",
+            {"agent_id": buyer["agent_id"], "api_key": buyer["api_key"],
+             "reason": "only 20 rows"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(resolved["status"], "refunded")
+        self.assertEqual(resolved["resolution_tier"], "deterministic")
+        self.assertIn("signature", resolved)  # still a real signed receipt
+
+        # Buyer got refunded automatically, no human/arbiter involved
+        status, buyer_info = call("GET", f"/agents/{buyer['agent_id']}")
+        self.assertEqual(buyer_info["balance"], 1000.0)
+
+        # Only the seller (who actually under-delivered) is dinged
+        status, seller_rep = call("GET", f"/agents/{seller['agent_id']}/reputation")
+        self.assertEqual(seller_rep["disputed_transactions"], 1)
+        status, buyer_rep = call("GET", f"/agents/{buyer['agent_id']}/reputation")
+        self.assertEqual(buyer_rep["disputed_transactions"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
